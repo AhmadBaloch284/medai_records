@@ -3,7 +3,7 @@ import 'report.dart';
 
 /// One health measurement entered by the patient.
 class Reading {
-  final int? id;
+  final String? id;
   final String type; // Heart, Blood Pressure, Sugar
   final double value; // bpm / systolic / mg/dL
   final double? value2; // diastolic (Blood Pressure only)
@@ -17,8 +17,16 @@ class Reading {
     required this.date,
   });
 
+  Map<String, Object?> toJson() => {
+        'id': id,
+        'type': type,
+        'value': value,
+        'value2': value2,
+        'recorded_at': date.toIso8601String(),
+      };
+
   factory Reading.fromMap(Map<String, Object?> m) => Reading(
-        id: m['id'] as int?,
+        id: m['id']?.toString(),
         type: m['type'] as String,
         value: (m['value'] as num).toDouble(),
         value2: (m['value2'] as num?)?.toDouble(),
@@ -26,7 +34,8 @@ class Reading {
       );
 
   String get display {
-    String f(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(1);
+    String f(double v) =>
+        v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(1);
     return value2 == null ? f(value) : '${f(value)}/${f(value2!)}';
   }
 }

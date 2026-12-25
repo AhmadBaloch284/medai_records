@@ -1,12 +1,11 @@
-import 'dart:convert';
 import 'dart:math';
-import 'package:crypto/crypto.dart';
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 import '../models/access_token.dart';
 import '../models/doctor.dart';
 import '../models/reading.dart';
 import '../models/report.dart';
+import '../utils/password_hasher.dart';
 
 /// Local SQLite database for the whole app.
 /// Tables: users, reports, access_tokens.
@@ -86,7 +85,7 @@ class DbHelper {
     await _createReadings(db);
 
     // Sample doctors so patients always have suggestions
-    // (demo seed password: set CHANGE_ME_DEMO_PASSWORD before use)
+    // (all use the password: doctor123)
     final doctors = [
       ['Dr. Ayesha Khan', 'ayesha@medai.com', 'Cardiologist'],
       ['Dr. Bilal Ahmed', 'bilal@medai.com', 'General Physician'],
@@ -97,16 +96,16 @@ class DbHelper {
       await db.insert('users', {
         'name': d[0],
         'email': d[1],
-        'password': hash('CHANGE_ME_DEMO_PASSWORD'),
+        'password': await hash('doctor123'),
         'role': 'Doctor',
         'specialty': d[2],
       });
     }
   }
 
-  /// Passwords are stored as SHA-256 hashes, never as plain text.
-  static String hash(String password) =>
-      sha256.convert(utf8.encode(password)).toString();
+  /// Passwords are stored as salted PBKDF2-HMAC-SHA256 hashes (legacy SQLite
+  /// fallback only; Supabase Auth handles passwords on the server).
+  static Future<String> hash(String password) => hashPassword(password);
 
   // ----------------------------- Users -----------------------------
 
@@ -133,7 +132,7 @@ class DbHelper {
     return db.insert('users', {
       'name': name.trim(),
       'email': email.trim().toLowerCase(),
-      'password': hash(password),
+      'password': await hash(password),
       'role': role,
       'age': age,
       'specialty': specialty,
@@ -228,11 +227,12 @@ class DbHelper {
       'revoked': 0,
     });
     return AccessToken(
-      id: id,
+      id: id.toString(),
       token: token,
-      patientId: patientId,
-      doctorId: doctorId,
+      patientId: patientId.toString(),
+      doctorId: doctorId.toString(),
       expiresAt: expires,
+      remainingSeconds: expires.difference(DateTime.now()).inSeconds,
     );
   }
 
@@ -275,11 +275,13 @@ class DbHelper {
     );
     if (rows.isEmpty) return null;
     final r = rows.first;
+    final expires = DateTime.parse(r['expires_at'] as String);
     return TokenGrant(
-      tokenId: r['token_id'] as int,
-      patientId: r['patient_id'] as int,
+      tokenId: r['token_id'].toString(),
+      patientId: r['patient_id'].toString(),
       patientName: r['name'] as String,
-      expiresAt: DateTime.parse(r['expires_at'] as String),
+      expiresAt: expires,
+      remainingSeconds: expires.difference(DateTime.now()).inSeconds.clamp(0, 86400),
     );
   }
 
@@ -385,9 +387,11 @@ class DbHelper {
     required String newPassword,
   }) async {
     final user = await getUserById(id);
-    if (user == null || user['password'] != hash(current)) return false;
+    if (user == null) return false;
+    final stored = user['password'] as String?;
+    if (stored == null || !await verifyPassword(current, stored)) return false;
     final db = await database;
-    await db.update('users', {'password': hash(newPassword)},
+    await db.update('users', {'password': await hash(newPassword)},
         where: 'id = ?', whereArgs: [id]);
     return true;
   }

@@ -4,36 +4,29 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import '../database/db_helper.dart';
+import 'package:provider/provider.dart';
 import '../models/doctor.dart';
 import '../models/report.dart';
+import '../repositories/auth_repository.dart';
+import '../repositories/doctor_repository.dart';
+import '../repositories/reading_repository.dart';
+import '../repositories/report_repository.dart';
 import '../theme/app_theme.dart';
+import '../utils/ai_settings.dart';
+import '../utils/gemini_classifier_client.dart';
+import '../utils/network_errors.dart';
+import '../utils/pdf_text_extractor.dart';
+import '../utils/reading_extractor.dart';
 import '../utils/report_actions.dart';
+import '../utils/report_classifier.dart';
 import '../widgets/token_sheet.dart';
 import '../widgets/health_trends_card.dart';
 import '../widgets/report_tile.dart';
 import 'doctor_home.dart';
 import 'profile_screen.dart';
 import 'doctors_screen.dart';
+import 'report_review_screen.dart';
 import 'reports_screen.dart';
-
-// ======================= Models & mock data =======================
-
-const _categories = ['Heart', 'Blood Pressure', 'Sugar'];
-
-const _catIcons = {
-  'Heart': LucideIcons.heart,
-  'Blood Pressure': LucideIcons.gauge,
-  'Sugar': LucideIcons.droplet,
-};
-
-const _catColors = {
-  'Heart': Color(0xFFE11D48),
-  'Blood Pressure': Color(0xFF2563EB),
-  'Sugar': Color(0xFFF59E0B),
-};
-
-
 
 void _confirmLogout(BuildContext context) {
   showDialog(
@@ -47,8 +40,11 @@ void _confirmLogout(BuildContext context) {
           child: const Text('Cancel'),
         ),
         TextButton(
-          onPressed: () {
+          onPressed: () async {
+            final auth = context.read<AuthRepository>();
             Navigator.pop(ctx);
+            await auth.logout();
+            if (!context.mounted) return;
             Navigator.pushNamedAndRemoveUntil(
                 context, '/login', (route) => false);
           },
@@ -73,11 +69,10 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   String _filter = 'All';
-  int _uploadCount = 0;
   int _tab = 0;
   String? _nameOverride;
   String? _ageOverride;
-  int? _userId;
+  String? _userId;
   String _role = 'Patient';
   bool _argsLoaded = false;
   int _reportVersion = 0;
@@ -91,21 +86,34 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_argsLoaded) return;
     _argsLoaded = true;
     final args = (ModalRoute.of(context)?.settings.arguments as Map?) ?? {};
-    _userId = args['id'] as int?;
+    _userId = args['id']?.toString();
     _role = (args['role'] ?? 'Patient') as String;
     _loadReports();
   }
 
   Future<void> _loadReports() async {
     if (_userId == null) return;
-    final list = await DbHelper.instance.getReports(_userId!);
-    final docs = await DbHelper.instance.getDoctors();
-    if (!mounted) return;
-    setState(() {
-      _doctors = docs;
-      _reports = list;
-      _reportVersion++;
-    });
+    try {
+      final reportRepo = context.read<ReportRepository>();
+      final doctorRepo = context.read<DoctorRepository>();
+      final list = await reportRepo.getReports(_userId!);
+      final docs = await doctorRepo.getDoctors();
+      if (!mounted) return;
+      setState(() {
+        _doctors = docs;
+        _reports = list;
+        _reportVersion++;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not load your records.'),
+          ),
+        ),
+      );
+    }
   }
 
   int _count(String cat) => _reports.where((r) => r.category == cat).length;
@@ -118,24 +126,10 @@ class _HomeScreenState extends State<HomeScreen> {
     return list;
   }
 
-  // Simulated AI: guesses the category from the file name (keyword rules)
-  String _classify(String fileName) {
-    final n = fileName.toLowerCase();
-    if (RegExp(r'heart|ecg|ekg|cardi|lipid|echo|cholesterol').hasMatch(n)) {
-      return 'Heart';
-    }
-    if (RegExp(r'\bbp\b|pressure|hypertension|blood_p').hasMatch(n)) {
-      return 'Blood Pressure';
-    }
-    if (RegExp(r'sugar|glucose|hba1c|diabet|insulin').hasMatch(n)) {
-      return 'Sugar';
-    }
-    // Unknown name: fall back to cycling through the categories
-    return _categories[_uploadCount % _categories.length];
-  }
-
   Future<void> _uploadReport() async {
     if (_userId == null) return;
+    final reportRepo = context.read<ReportRepository>();
+    final readingRepo = context.read<ReadingRepository>();
 
     // 1. Choose a PDF from the phone
     final files = await FilePicker.pickFiles(
@@ -153,7 +147,7 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
-    // 2. Progress dialog
+    // 2. Progress dialog while reading PDF text (and running OCR if scanned)
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -162,48 +156,141 @@ class _HomeScreenState extends State<HomeScreen> {
           children: [
             CircularProgressIndicator(color: AppColors.primary),
             SizedBox(width: 20),
-            Expanded(child: Text('AI is reading and classifying your PDF...')),
+            Expanded(
+              child: Text('Reading PDF text & extracting health values...'),
+            ),
           ],
         ),
       ),
     );
 
-    String cat;
+    final title =
+        picked.name.replaceAll(RegExp(r'\.pdf$', caseSensitive: false), '');
+    final routeArgs =
+        (ModalRoute.of(context)?.settings.arguments as Map?) ?? {};
+    final patientName = _nameOverride ?? routeArgs['name']?.toString();
+    late final File savedLocal;
+    late final PdfExtractionOutput pdfOutput;
+    late final ClassificationResult classification;
+    late final ExtractionResult extraction;
+
     try {
-      // 3. Copy the PDF into the app's private storage
+      // 3. Copy the PDF into private app storage so it stays valid during review
       final docs = await getApplicationDocumentsDirectory();
       final dir = Directory(p.join(docs.path, 'reports'));
       await dir.create(recursive: true);
-      final saved = await File(srcPath).copy(p.join(
+      savedLocal = await File(srcPath).copy(p.join(
           dir.path, '${DateTime.now().millisecondsSinceEpoch}_${picked.name}'));
 
-      // 4. Simulated AI classification + save to the database
-      cat = _classify(picked.name);
-      await Future.delayed(const Duration(seconds: 2));
-      await DbHelper.instance.insertReport(
-        userId: _userId!,
-        title: picked.name.replaceAll(RegExp(r'\.pdf$', caseSensitive: false), ''),
-        category: cat,
-        filePath: saved.path,
+      // 4. Extract real text (with on-device OCR fallback for scanned PDFs)
+      pdfOutput = await extractTextFromPdf(savedLocal.path);
+      final onlineAiEnabled =
+          await AiSettings.isOnlineClassificationEnabled();
+      classification = await classifyReportHybrid(
+        text: pdfOutput.text,
+        fileName: picked.name,
+        patientName: patientName,
+        onlineEnabled: onlineAiEnabled,
+        callLlm: invokeGeminiClassifierEdgeFunction,
       );
+      extraction = extractReadingsFromText(pdfOutput.text);
     } catch (e) {
       if (!mounted) return;
       Navigator.pop(context);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Upload failed. Please try again.')),
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not read this PDF.'),
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (!mounted) return;
+    Navigator.pop(context); // close reading progress dialog
+
+    // 5. Let the user review/edit the category and any extracted readings
+    final confirmed = await Navigator.push<ConfirmedReportUpload>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ReportReviewScreen(
+          title: title,
+          classification: classification,
+          extraction: extraction,
+          usedOcr: pdfOutput.usedOcr,
+        ),
+      ),
+    );
+    if (confirmed == null || !mounted) {
+      // User cancelled — clean up the temporary local copy.
+      try {
+        if (savedLocal.existsSync()) await savedLocal.delete();
+      } catch (_) {}
+      return;
+    }
+
+    // 6. Upload PDF + save confirmed readings
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(
+          children: [
+            CircularProgressIndicator(color: AppColors.primary),
+            SizedBox(width: 20),
+            Expanded(child: Text('Uploading report securely...')),
+          ],
+        ),
+      ),
+    );
+
+    try {
+      await reportRepo.addReport(
+        userId: _userId!,
+        title: title,
+        category: confirmed.category,
+        filePath: savedLocal.path,
+      );
+      for (final reading in confirmed.readingsToSave) {
+        await readingRepo.addReading(
+          userId: _userId!,
+          type: reading.type,
+          value: reading.value,
+          value2: reading.value2,
+          date: reading.date,
+        );
+      }
+      // Clean up temporary plaintext copy after uploading to private cloud storage.
+      try {
+        if (savedLocal.existsSync()) await savedLocal.delete();
+      } catch (_) {}
+    } catch (e) {
+      if (!mounted) return;
+      Navigator.pop(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Upload failed. Please try again.'),
+          ),
+        ),
       );
       return;
     }
 
     if (!mounted) return;
     Navigator.pop(context);
-    _uploadCount++;
     await _loadReports();
     if (!mounted) return;
+    final savedCount = confirmed.readingsToSave.length;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         backgroundColor: AppColors.primary,
-        content: Text('"${picked.name}" classified as "$cat" by AI'),
+        content: Text(
+          savedCount == 0
+              ? '"$title" saved as "${confirmed.category}"'
+              : '"$title" saved as "${confirmed.category}" (+$savedCount reading(s))',
+        ),
       ),
     );
   }
@@ -217,7 +304,7 @@ class _HomeScreenState extends State<HomeScreen> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       builder: (_) => TokenSheet(
-        patientId: _userId ?? 0,
+        patientId: _userId ?? '',
         initial: doctor ?? _doctors.first,
         doctors: _doctors,
       ),
@@ -234,7 +321,7 @@ class _HomeScreenState extends State<HomeScreen> {
     Widget body;
     if (_tab == 3) {
       body = ProfileScreen(
-        userId: _userId ?? 0,
+        userId: _userId ?? '',
         onLogout: () => _confirmLogout(context),
         onUpdated: (n, a) => setState(() {
           _nameOverride = n;
@@ -244,12 +331,12 @@ class _HomeScreenState extends State<HomeScreen> {
     } else if (isDoctor) {
       body = DoctorHome(
         name: name,
-        doctorId: _userId ?? 0,
+        doctorId: _userId ?? '',
         onLogout: () => _confirmLogout(context),
       );
     } else if (_tab == 1) {
       body = ReportsScreen(
-          key: ValueKey(_reportVersion), userId: _userId ?? 0);
+          key: ValueKey(_reportVersion), userId: _userId ?? '');
     } else if (_tab == 2) {
       body = DoctorsScreen(
         key: ValueKey(_reportVersion),
@@ -356,7 +443,7 @@ class _HomeScreenState extends State<HomeScreen> {
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: Row(
             children: [
-              for (final c in _categories)
+              for (final c in kCategories)
                 Expanded(child: _categoryCard(c)),
             ],
           ),
@@ -401,7 +488,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
         // ---------- Health trends (real readings) ----------
         _sectionTitle('Health Trends (AI Analysis)'),
-        HealthTrendsCard(userId: _userId ?? 0, editable: true),
+        HealthTrendsCard(userId: _userId ?? '', editable: true),
 
         // ---------- Recent reports ----------
         _sectionTitle('Reports (Newest First)'),
@@ -411,7 +498,7 @@ class _HomeScreenState extends State<HomeScreen> {
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 16),
             children: [
-              for (final f in ['All', ..._categories])
+              for (final f in ['All', ...kCategories])
                 Padding(
                   padding: const EdgeInsets.only(right: 8),
                   child: ChoiceChip(
@@ -479,7 +566,7 @@ class _HomeScreenState extends State<HomeScreen> {
       );
 
   Widget _categoryCard(String c) {
-    final color = _catColors[c]!;
+    final color = kCatColors[c]!;
     return GestureDetector(
       onTap: () => setState(() => _filter = c),
       child: Container(
@@ -501,7 +588,7 @@ class _HomeScreenState extends State<HomeScreen> {
           children: [
             CircleAvatar(
               backgroundColor: color.withOpacity(0.12),
-              child: Icon(_catIcons[c], color: color),
+              child: Icon(kCatIcons[c], color: color),
             ),
             const SizedBox(height: 8),
             Text(c,
@@ -522,7 +609,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final mine = _reports.map((r) => r.category).toSet();
     final match = d.categories.where(mine.contains).toList();
     final color =
-        match.isNotEmpty ? _catColors[match.first]! : AppColors.primary;
+        match.isNotEmpty ? kCatColors[match.first]! : AppColors.primary;
     return Container(
       width: 180,
       margin: const EdgeInsets.only(right: 12, bottom: 6),

@@ -1,13 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import '../database/db_helper.dart';
+import 'package:provider/provider.dart';
+import '../repositories/token_repository.dart';
 import '../theme/app_theme.dart';
+import '../utils/validators.dart';
 import 'patient_records_screen.dart';
 
 /// Doctor dashboard: enter a patient's token to view their records.
 class DoctorHome extends StatefulWidget {
   final String name;
-  final int doctorId;
+  final String doctorId;
   final VoidCallback onLogout;
 
   const DoctorHome({
@@ -37,19 +39,24 @@ class _DoctorHomeState extends State<DoctorHome> {
 
   Future<void> _access() async {
     final token = _ctrl.text.trim();
-    if (token.length != 6) {
-      _snack('Please enter the 6-character token.');
+    final err = Validators.token(token);
+    if (err != null) {
+      _snack(err);
       return;
     }
     FocusScope.of(context).unfocus();
     setState(() => _loading = true);
-    final grant = await DbHelper.instance
+    final result = await context
+        .read<TokenRepository>()
         .redeemToken(token: token, doctorId: widget.doctorId);
     if (!mounted) return;
     setState(() => _loading = false);
 
+    final grant = result.grant;
     if (grant == null) {
-      _snack('Invalid or expired token. Ask the patient for a new one.');
+      _snack(
+        result.error ?? 'Invalid or expired token. Ask the patient for a new one.',
+      );
       return;
     }
     _ctrl.clear();

@@ -1,7 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import '../database/db_helper.dart';
+import 'package:provider/provider.dart';
+import '../models/app_user.dart';
+import '../repositories/auth_repository.dart';
+import '../repositories/reading_repository.dart';
+import '../repositories/report_repository.dart';
 import '../theme/app_theme.dart';
+import '../utils/ai_settings.dart';
+import '../utils/data_export.dart';
+import '../utils/network_errors.dart';
+import '../utils/validators.dart';
 
 const _specialties = [
   'Cardiologist',
@@ -12,7 +20,7 @@ const _specialties = [
 
 /// Profile tab: view/edit details, change password, logout.
 class ProfileScreen extends StatefulWidget {
-  final int userId;
+  final String userId;
   final VoidCallback onLogout;
   final void Function(String name, String age) onUpdated;
 
@@ -28,21 +36,130 @@ class ProfileScreen extends StatefulWidget {
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
-  Map<String, Object?>? _user;
+  AppUser? _user;
+  bool _exporting = false;
+  bool _deleting = false;
+  bool _useOnlineAi = AiSettings.defaultOnlineEnabled;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _loadAiSetting();
+  }
+
+  Future<void> _loadAiSetting() async {
+    final enabled = await AiSettings.isOnlineClassificationEnabled();
+    if (!mounted) return;
+    setState(() => _useOnlineAi = enabled);
+  }
+
+  Future<void> _toggleOnlineAi(bool value) async {
+    setState(() => _useOnlineAi = value);
+    await AiSettings.setOnlineClassificationEnabled(value);
   }
 
   Future<void> _load() async {
-    final u = await DbHelper.instance.getUserById(widget.userId);
-    if (!mounted) return;
-    setState(() => _user = u);
+    try {
+      final u = await context.read<AuthRepository>().getUserById(widget.userId);
+      if (!mounted) return;
+      setState(() => _user = u);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not load profile.'),
+          ),
+        ),
+      );
+    }
   }
 
-  bool get _isDoctor => _user?['role'] == 'Doctor';
+  Future<void> _exportData() async {
+    final u = _user;
+    if (u == null || _exporting) return;
+    setState(() => _exporting = true);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final count = await exportUserDataZip(
+        user: u,
+        reportRepo: context.read<ReportRepository>(),
+        readingRepo: context.read<ReadingRepository>(),
+      );
+      messenger.showSnackBar(
+        SnackBar(
+          backgroundColor: AppColors.primary,
+          content: Text('Exported backup with $count PDF report(s).'),
+        ),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Export failed. Please try again.'),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  Future<void> _deleteAccount() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete account and data?'),
+        content: const Text(
+          'This permanently deletes your profile, all uploaded PDF reports, '
+          'all health readings, and all access tokens from the cloud. '
+          'This action cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text(
+              'Delete Forever',
+              style: TextStyle(color: AppColors.error),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+
+    setState(() => _deleting = true);
+    final auth = context.read<AuthRepository>();
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await auth.deleteAccount();
+      if (!mounted) return;
+      Navigator.pushNamedAndRemoveUntil(context, '/login', (route) => false);
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Account and data deleted.')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _deleting = false);
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(
+              e,
+              fallback: 'Could not delete account. Please try again.',
+            ),
+          ),
+        ),
+      );
+    }
+  }
+
+  bool get _isDoctor => _user?.isDoctor ?? false;
 
   Future<void> _edit() async {
     final saved = await showModalBottomSheet<bool>(
@@ -56,8 +173,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (saved == true) {
       await _load();
       widget.onUpdated(
-        (_user!['name'] as String),
-        (_user!['age'] ?? '').toString(),
+        _user!.name,
+        (_user!.age ?? '').toString(),
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -99,8 +216,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (u == null) {
       return const Center(child: CircularProgressIndicator());
     }
-    final name = u['name'] as String;
-    final role = u['role'] as String;
+    final name = u.name;
+    final role = u.role;
 
     return ListView(
       padding: EdgeInsets.zero,
@@ -165,14 +282,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
           ),
           child: Column(
             children: [
-              _infoRow(LucideIcons.mail, 'Email', u['email'] as String),
+              _infoRow(LucideIcons.mail, 'Email', u.email),
               const Divider(height: 1),
               if (_isDoctor)
                 _infoRow(LucideIcons.stethoscope, 'Specialty',
-                    (u['specialty'] ?? 'Not set').toString())
+                    u.specialty ?? 'Not set')
               else
                 _infoRow(LucideIcons.cake, 'Age',
-                    u['age'] == null ? 'Not set' : '${u['age']} years'),
+                    u.age == null ? 'Not set' : '${u.age} years'),
             ],
           ),
         ),
@@ -203,11 +320,49 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 onTap: _changePassword,
               ),
               const Divider(height: 1),
+              SwitchListTile(
+                secondary:
+                    const Icon(LucideIcons.sparkles, color: AppColors.primary),
+                title: const Text('Use AI classification (online)'),
+                subtitle: const Text(
+                  'Uses Gemini via Supabase; falls back offline when off or without internet.',
+                  style: TextStyle(fontSize: 12),
+                ),
+                value: _useOnlineAi,
+                activeThumbColor: AppColors.primary,
+                onChanged: _toggleOnlineAi,
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading:
+                    const Icon(LucideIcons.download, color: AppColors.primary),
+                title: Text(_exporting ? 'Exporting data...' : 'Export my data (ZIP)'),
+                subtitle: const Text('Backup PDFs + readings JSON',
+                    style: TextStyle(fontSize: 12)),
+                trailing: _exporting
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(LucideIcons.chevronRight, size: 18),
+                onTap: _exporting ? null : _exportData,
+              ),
+              const Divider(height: 1),
               ListTile(
                 leading: const Icon(LucideIcons.logOut, color: AppColors.error),
                 title: const Text('Logout',
                     style: TextStyle(color: AppColors.error)),
                 onTap: widget.onLogout,
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(LucideIcons.trash2, color: AppColors.error),
+                title: Text(
+                  _deleting ? 'Deleting account...' : 'Delete my account and data',
+                  style: const TextStyle(color: AppColors.error),
+                ),
+                onTap: _deleting ? null : _deleteAccount,
               ),
             ],
           ),
@@ -230,8 +385,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
               SizedBox(height: 6),
               Text(
                 'AI-assisted medical records management. Reports and readings '
-                'are stored on this device, and doctors can only view them '
-                'with a time-limited token you create.\n\nVersion 1.0.0',
+                'are stored securely in the cloud (Supabase), and doctors can '
+                'only view them with a server-verified, time-limited token.\n\n'
+                'Version 1.0.0',
                 style: TextStyle(color: AppColors.textGrey, fontSize: 13),
               ),
             ],
@@ -246,7 +402,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 // ============================ Edit profile ============================
 
 class _EditProfileSheet extends StatefulWidget {
-  final Map<String, Object?> user;
+  final AppUser user;
   const _EditProfileSheet({required this.user});
 
   @override
@@ -255,13 +411,13 @@ class _EditProfileSheet extends StatefulWidget {
 
 class _EditProfileSheetState extends State<_EditProfileSheet> {
   final _formKey = GlobalKey<FormState>();
-  late final _name = TextEditingController(text: widget.user['name'] as String);
+  late final _name = TextEditingController(text: widget.user.name);
   late final _age =
-      TextEditingController(text: (widget.user['age'] ?? '').toString());
-  late String? _specialty = widget.user['specialty'] as String?;
+      TextEditingController(text: (widget.user.age ?? '').toString());
+  late String? _specialty = widget.user.specialty;
   bool _saving = false;
 
-  bool get _isDoctor => widget.user['role'] == 'Doctor';
+  bool get _isDoctor => widget.user.isDoctor;
 
   @override
   void dispose() {
@@ -273,12 +429,12 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
   Future<void> _save() async {
     if (!_formKey.currentState!.validate()) return;
     setState(() => _saving = true);
-    await DbHelper.instance.updateProfile(
-      id: widget.user['id'] as int,
-      name: _name.text,
-      age: _isDoctor ? null : int.tryParse(_age.text.trim()),
-      specialty: _isDoctor ? _specialty : null,
-    );
+    await context.read<AuthRepository>().updateProfile(
+          id: widget.user.id,
+          name: _name.text,
+          age: _isDoctor ? null : int.tryParse(_age.text.trim()),
+          specialty: _isDoctor ? _specialty : null,
+        );
     if (!mounted) return;
     Navigator.pop(context, true);
   }
@@ -306,9 +462,7 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
               controller: _name,
               textCapitalization: TextCapitalization.words,
               decoration: _dec('Full name'),
-              validator: (v) => (v == null || v.trim().length < 3)
-                  ? 'Name must be at least 3 characters'
-                  : null,
+              validator: Validators.name,
             ),
             const SizedBox(height: 14),
             if (_isDoctor)
@@ -320,19 +474,14 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
                     DropdownMenuItem(value: s, child: Text(s)),
                 ],
                 onChanged: (v) => setState(() => _specialty = v),
-                validator: (v) => v == null ? 'Select your specialty' : null,
+                validator: Validators.specialty,
               )
             else
               TextFormField(
                 controller: _age,
                 keyboardType: TextInputType.number,
                 decoration: _dec('Age'),
-                validator: (v) {
-                  final a = int.tryParse(v ?? '');
-                  if (a == null) return 'Enter your age';
-                  if (a < 1 || a > 120) return 'Enter a valid age (1-120)';
-                  return null;
-                },
+                validator: Validators.age,
               ),
             const SizedBox(height: 18),
             ElevatedButton(
@@ -349,7 +498,7 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
 // ============================ Change password ============================
 
 class _PasswordSheet extends StatefulWidget {
-  final int userId;
+  final String userId;
   const _PasswordSheet({required this.userId});
 
   @override
@@ -379,11 +528,11 @@ class _PasswordSheetState extends State<_PasswordSheet> {
       _saving = true;
       _error = null;
     });
-    final ok = await DbHelper.instance.changePassword(
-      id: widget.userId,
-      current: _current.text,
-      newPassword: _new.text,
-    );
+    final ok = await context.read<AuthRepository>().changePassword(
+          id: widget.userId,
+          currentPassword: _current.text,
+          newPassword: _new.text,
+        );
     if (!mounted) return;
     if (ok) {
       Navigator.pop(context, true);
@@ -430,17 +579,14 @@ class _PasswordSheetState extends State<_PasswordSheet> {
               controller: _new,
               obscureText: _hide,
               decoration: _dec('New password'),
-              validator: (v) => (v == null || v.length < 6)
-                  ? 'Password must be at least 6 characters'
-                  : null,
+              validator: Validators.password,
             ),
             const SizedBox(height: 14),
             TextFormField(
               controller: _confirm,
               obscureText: _hide,
               decoration: _dec('Confirm new password'),
-              validator: (v) =>
-                  v != _new.text ? 'Passwords do not match' : null,
+              validator: (v) => Validators.confirmPassword(v, _new.text),
             ),
             if (_error != null) ...[
               const SizedBox(height: 10),

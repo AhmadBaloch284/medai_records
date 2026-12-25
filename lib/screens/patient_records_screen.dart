@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import '../database/db_helper.dart';
+import 'package:provider/provider.dart';
 import '../models/access_token.dart';
 import '../models/report.dart';
+import '../repositories/report_repository.dart';
+import '../repositories/token_repository.dart';
 import '../theme/app_theme.dart';
+import '../utils/network_errors.dart';
 import '../utils/report_actions.dart';
 import '../widgets/health_trends_card.dart';
 import '../widgets/report_tile.dart';
@@ -22,15 +25,17 @@ class _PatientRecordsScreenState extends State<PatientRecordsScreen> {
   List<Report> _reports = [];
   bool _loading = true;
   String _filter = 'All';
-  late Duration _remaining;
+  late int _remainingSeconds;
   Timer? _timer;
   int _ticks = 0;
   bool _closing = false;
+  bool _offline = false;
 
   @override
   void initState() {
     super.initState();
-    _remaining = widget.grant.expiresAt.difference(DateTime.now());
+    // Initial countdown comes strictly from SERVER remainingSeconds.
+    _remainingSeconds = widget.grant.remainingSeconds;
     _load();
     _timer = Timer.periodic(const Duration(seconds: 1), _tick);
   }
@@ -42,27 +47,61 @@ class _PatientRecordsScreenState extends State<PatientRecordsScreen> {
   }
 
   Future<void> _load() async {
-    final list = await DbHelper.instance.getReports(widget.grant.patientId);
-    if (!mounted) return;
-    setState(() {
-      _reports = list;
-      _loading = false;
-    });
+    try {
+      final list = await context
+          .read<ReportRepository>()
+          .getReports(widget.grant.patientId);
+      if (!mounted) return;
+      setState(() {
+        _reports = list;
+        _loading = false;
+        _offline = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _offline = isOfflineError(e);
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not load patient reports.'),
+          ),
+        ),
+      );
+    }
   }
 
   Future<void> _tick(Timer t) async {
     _ticks++;
-    final left = widget.grant.expiresAt.difference(DateTime.now());
+    var nextSeconds = _remainingSeconds - 1;
     var revoked = false;
+    var checkFailed = false;
+
     if (_ticks % 5 == 0) {
-      revoked = !(await DbHelper.instance.isTokenActive(widget.grant.tokenId));
+      try {
+        final status = await context
+            .read<TokenRepository>()
+            .checkTokenStatus(widget.grant.tokenId);
+        if (!status.active) {
+          revoked = true;
+        } else {
+          // Resync countdown with authoritative server clock.
+          nextSeconds = status.remainingSeconds;
+        }
+        _offline = false;
+      } catch (e) {
+        checkFailed = true;
+        if (isOfflineError(e)) _offline = true;
+      }
     }
     if (!mounted) return;
-    if (left.inSeconds <= 0 || revoked) {
+    if (revoked || (!checkFailed && nextSeconds <= 0)) {
       _end(revoked ? 'The patient ended your access.' : 'Access has expired.');
       return;
     }
-    setState(() => _remaining = left);
+    setState(() => _remainingSeconds = nextSeconds < 0 ? 0 : nextSeconds);
   }
 
   void _end(String message) {
@@ -135,7 +174,7 @@ class _PatientRecordsScreenState extends State<PatientRecordsScreen> {
                           size: 16, color: Colors.white70),
                       const SizedBox(width: 6),
                       Text(
-                        'Read-only access  •  expires in ${formatRemaining(_remaining)}',
+                        'Read-only access  •  expires in ${formatRemaining(Duration(seconds: _remainingSeconds))}',
                         style: const TextStyle(color: Colors.white70),
                       ),
                     ],
@@ -146,6 +185,16 @@ class _PatientRecordsScreenState extends State<PatientRecordsScreen> {
           ),
 
           // ---------- Scrollable content ----------
+          if (_offline)
+            Container(
+              width: double.infinity,
+              color: Colors.orange.shade100,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: const Text(
+                'Offline mode — showing previously loaded data.',
+                style: TextStyle(fontSize: 12.5, color: Colors.black87),
+              ),
+            ),
           Expanded(
             child: ListView(
               padding: const EdgeInsets.only(bottom: 24),

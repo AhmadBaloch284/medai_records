@@ -2,14 +2,16 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import '../database/db_helper.dart';
+import 'package:provider/provider.dart';
 import '../models/access_token.dart';
 import '../models/doctor.dart';
+import '../repositories/token_repository.dart';
 import '../theme/app_theme.dart';
+import '../utils/network_errors.dart';
 
 /// Patient side: create / view / revoke a time-limited access token.
 class TokenSheet extends StatefulWidget {
-  final int patientId;
+  final String patientId;
   final Doctor initial;
   final List<Doctor> doctors;
 
@@ -28,8 +30,9 @@ class _TokenSheetState extends State<TokenSheet> {
   late Doctor _doctor = widget.initial;
   int _hours = 1;
   AccessToken? _active;
-  Duration _remaining = Duration.zero;
+  int _remainingSeconds = 0;
   Timer? _timer;
+  bool _busy = false;
 
   @override
   void initState() {
@@ -44,18 +47,33 @@ class _TokenSheetState extends State<TokenSheet> {
   }
 
   Future<void> _loadActive() async {
-    final t = await DbHelper.instance
-        .getActiveToken(widget.patientId, _doctor.id);
-    if (!mounted) return;
-    _setActive(t);
+    try {
+      final t = await context
+          .read<TokenRepository>()
+          .getActiveToken(widget.patientId, _doctor.id);
+      if (!mounted) return;
+      _setActive(t);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not check active token.'),
+          ),
+        ),
+      );
+    }
   }
 
   void _setActive(AccessToken? t) {
     _timer?.cancel();
+    final secs = t == null
+        ? 0
+        : (t.remainingSeconds ??
+            t.expiresAt.difference(DateTime.now()).inSeconds);
     setState(() {
       _active = t;
-      _remaining =
-          t == null ? Duration.zero : t.expiresAt.difference(DateTime.now());
+      _remainingSeconds = secs < 0 ? 0 : secs;
     });
     if (t == null) return;
     _timer = Timer.periodic(const Duration(seconds: 1), (tm) {
@@ -63,35 +81,66 @@ class _TokenSheetState extends State<TokenSheet> {
         tm.cancel();
         return;
       }
-      final left = t.expiresAt.difference(DateTime.now());
-      if (left.inSeconds <= 0) {
+      final next = _remainingSeconds - 1;
+      if (next <= 0) {
         tm.cancel();
-        setState(() => _active = null); // token expired
+        setState(() {
+          _active = null; // token expired
+          _remainingSeconds = 0;
+        });
       } else {
-        setState(() => _remaining = left);
+        setState(() => _remainingSeconds = next);
       }
     });
   }
 
   Future<void> _generate() async {
-    final t = await DbHelper.instance.createToken(
-      patientId: widget.patientId,
-      doctorId: _doctor.id,
-      hours: _hours,
-    );
-    if (!mounted) return;
-    _setActive(t);
+    setState(() => _busy = true);
+    try {
+      final t = await context.read<TokenRepository>().createToken(
+            patientId: widget.patientId,
+            doctorId: _doctor.id,
+            hours: _hours,
+          );
+      if (!mounted) return;
+      _setActive(t);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not create token.'),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _revoke() async {
     final t = _active;
     if (t == null) return;
-    await DbHelper.instance.revokeToken(t.id);
-    if (!mounted) return;
-    _setActive(null);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Access revoked')),
-    );
+    setState(() => _busy = true);
+    try {
+      await context.read<TokenRepository>().revokeToken(t.id);
+      if (!mounted) return;
+      _setActive(null);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Access revoked')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not revoke token.'),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   @override
@@ -153,7 +202,7 @@ class _TokenSheetState extends State<TokenSheet> {
           const SizedBox(height: 16),
           if (active == null)
             ElevatedButton(
-              onPressed: _generate,
+              onPressed: _busy ? null : _generate,
               child: const Text('Generate Access Token'),
             )
           else
@@ -170,30 +219,60 @@ class _TokenSheetState extends State<TokenSheet> {
                   Text('For ${_doctor.displayName}',
                       style: const TextStyle(color: AppColors.textGrey)),
                   const SizedBox(height: 6),
-                  Text(active.token,
-                      style: const TextStyle(
-                          fontSize: 32,
-                          letterSpacing: 6,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.primaryDark)),
-                  const SizedBox(height: 6),
-                  Text('Expires in ${formatRemaining(_remaining)}',
-                      style: const TextStyle(color: AppColors.textGrey)),
+                  if (active.token != null) ...[
+                    Text(active.token!,
+                        style: const TextStyle(
+                            fontSize: 32,
+                            letterSpacing: 6,
+                            fontWeight: FontWeight.bold,
+                            color: AppColors.primaryDark)),
+                    const SizedBox(height: 4),
+                    const Text(
+                      'Copy it now — for security, only a hash is saved.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 11.5, color: AppColors.textGrey),
+                    ),
+                  ] else ...[
+                    const Icon(LucideIcons.shieldCheck,
+                        size: 32, color: AppColors.primary),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Active token exists\n(hidden because it is stored hashed)',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.primaryDark),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Text(
+                    'Expires in ${formatRemaining(Duration(seconds: _remainingSeconds))}',
+                    style: const TextStyle(color: AppColors.textGrey),
+                  ),
                   const SizedBox(height: 10),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
+                  Wrap(
+                    alignment: WrapAlignment.center,
+                    spacing: 4,
                     children: [
+                      if (active.token != null)
+                        TextButton.icon(
+                          onPressed: () {
+                            Clipboard.setData(
+                                ClipboardData(text: active.token!));
+                            ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('Token copied')));
+                          },
+                          icon: const Icon(LucideIcons.copy, size: 18),
+                          label: const Text('Copy'),
+                        )
+                      else
+                        TextButton.icon(
+                          onPressed: _busy ? null : _generate,
+                          icon: const Icon(LucideIcons.refreshCw, size: 16),
+                          label: const Text('New Code'),
+                        ),
                       TextButton.icon(
-                        onPressed: () {
-                          Clipboard.setData(ClipboardData(text: active.token));
-                          ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('Token copied')));
-                        },
-                        icon: const Icon(LucideIcons.copy, size: 18),
-                        label: const Text('Copy'),
-                      ),
-                      TextButton.icon(
-                        onPressed: _revoke,
+                        onPressed: _busy ? null : _revoke,
                         icon: const Icon(LucideIcons.ban,
                             size: 18, color: AppColors.error),
                         label: const Text('Revoke',

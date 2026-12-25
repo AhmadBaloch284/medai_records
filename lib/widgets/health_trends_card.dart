@@ -1,15 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import '../database/db_helper.dart';
+import 'package:provider/provider.dart';
 import '../models/reading.dart';
 import '../models/report.dart';
+import '../repositories/reading_repository.dart';
 import '../theme/app_theme.dart';
+import '../utils/network_errors.dart';
 import 'trend_chart.dart';
 
 /// Real health analytics from the patient's saved readings.
 /// Patients can add/delete readings; doctors see it read-only.
 class HealthTrendsCard extends StatefulWidget {
-  final int userId;
+  final String userId;
   final bool editable;
 
   const HealthTrendsCard({
@@ -34,12 +36,26 @@ class _HealthTrendsCardState extends State<HealthTrendsCard> {
   }
 
   Future<void> _load() async {
-    final list = await DbHelper.instance.getReadings(widget.userId, _type);
-    if (!mounted) return;
-    setState(() {
-      _readings = list;
-      _loading = false;
-    });
+    try {
+      final list = await context
+          .read<ReadingRepository>()
+          .getReadings(widget.userId, _type);
+      if (!mounted) return;
+      setState(() {
+        _readings = list;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not load readings.'),
+          ),
+        ),
+      );
+    }
   }
 
   Future<void> _add() async {
@@ -55,13 +71,37 @@ class _HealthTrendsCardState extends State<HealthTrendsCard> {
   }
 
   Future<void> _addSamples() async {
-    await DbHelper.instance.insertSampleReadings(widget.userId, _type);
-    _load();
+    try {
+      await context
+          .read<ReadingRepository>()
+          .addSampleReadings(widget.userId, _type);
+      _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not add sample readings.'),
+          ),
+        ),
+      );
+    }
   }
 
   Future<void> _delete(Reading r) async {
-    await DbHelper.instance.deleteReading(r.id!);
-    _load();
+    try {
+      await context.read<ReadingRepository>().deleteReading(r.id!);
+      _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not delete reading.'),
+          ),
+        ),
+      );
+    }
   }
 
   @override
@@ -218,7 +258,7 @@ class _HealthTrendsCardState extends State<HealthTrendsCard> {
 
 class _AddReadingSheet extends StatefulWidget {
   final String type;
-  final int userId;
+  final String userId;
   const _AddReadingSheet({required this.type, required this.userId});
 
   @override
@@ -261,15 +301,27 @@ class _AddReadingSheetState extends State<_AddReadingSheet> {
   Future<void> _save() async {
     if (!_formKey.currentState!.validate()) return;
     setState(() => _saving = true);
-    await DbHelper.instance.insertReading(
-      userId: widget.userId,
-      type: widget.type,
-      value: double.parse(_v1.text),
-      value2: _isBp ? double.parse(_v2.text) : null,
-      date: _date,
-    );
-    if (!mounted) return;
-    Navigator.pop(context, true);
+    try {
+      await context.read<ReadingRepository>().addReading(
+            userId: widget.userId,
+            type: widget.type,
+            value: double.parse(_v1.text),
+            value2: _isBp ? double.parse(_v2.text) : null,
+            date: _date,
+          );
+      if (!mounted) return;
+      Navigator.pop(context, true);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not save reading.'),
+          ),
+        ),
+      );
+    }
   }
 
   @override

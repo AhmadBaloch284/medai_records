@@ -1,15 +1,16 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import '../database/db_helper.dart';
+import 'package:provider/provider.dart';
 import '../models/report.dart';
+import '../repositories/report_repository.dart';
 import '../theme/app_theme.dart';
+import '../utils/network_errors.dart';
 import '../utils/report_actions.dart';
 import '../widgets/report_tile.dart';
 
 /// "Reports" tab: all of the patient's reports with search and filters.
 class ReportsScreen extends StatefulWidget {
-  final int userId;
+  final String userId;
   const ReportsScreen({super.key, required this.userId});
 
   @override
@@ -35,12 +36,25 @@ class _ReportsScreenState extends State<ReportsScreen> {
   }
 
   Future<void> _load() async {
-    final list = await DbHelper.instance.getReports(widget.userId);
-    if (!mounted) return;
-    setState(() {
-      _all = list; // already newest first
-      _loading = false;
-    });
+    try {
+      final list =
+          await context.read<ReportRepository>().getReports(widget.userId);
+      if (!mounted) return;
+      setState(() {
+        _all = list; // already newest first
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not load reports.'),
+          ),
+        ),
+      );
+    }
   }
 
   List<Report> get _visible {
@@ -70,14 +84,20 @@ class _ReportsScreenState extends State<ReportsScreen> {
         ],
       ),
     );
-    if (ok != true) return;
+    if (ok != true || !mounted) return;
     try {
-      if (r.filePath != null && File(r.filePath!).existsSync()) {
-        await File(r.filePath!).delete();
-      }
-    } catch (_) {}
-    await DbHelper.instance.deleteReport(r.id!);
-    await _load();
+      await context.read<ReportRepository>().deleteReport(r);
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: 'Could not delete report.'),
+          ),
+        ),
+      );
+    }
   }
 
   @override

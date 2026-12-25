@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import '../database/db_helper.dart';
+import 'package:provider/provider.dart';
+import '../models/app_user.dart';
+import '../repositories/auth_repository.dart';
 import '../theme/app_theme.dart';
+import '../utils/validators.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -48,8 +51,8 @@ class _LoginScreenState extends State<LoginScreen> {
     FocusScope.of(context).unfocus();
     setState(() => _loading = true);
 
+    final auth = context.read<AuthRepository>();
     final email = _emailCtrl.text.trim().toLowerCase();
-    final db = DbHelper.instance;
 
     void fail(String msg) {
       if (!mounted) return;
@@ -60,29 +63,15 @@ class _LoginScreenState extends State<LoginScreen> {
     }
 
     try {
-      Map<String, Object?> user;
+      final AppUser user;
       if (_isLogin) {
-        final saved = await db.getUserByEmail(email);
-        if (saved == null) {
-          fail('Wrong email or password. Please try again.');
-          return;
-        }
-        if (saved['password'] != DbHelper.hash(_passCtrl.text)) {
-          fail('Wrong email or password. Please try again.');
-          return;
-        }
-        if (saved['role'] != _role) {
-          fail('This account is registered as a ${saved['role']}. '
-              'Please select the correct role.');
-          return;
-        }
-        user = saved;
+        user = await auth.login(
+          email: email,
+          password: _passCtrl.text,
+          role: _role,
+        );
       } else {
-        if (await db.getUserByEmail(email) != null) {
-          fail('This email is already registered. Please log in.');
-          return;
-        }
-        final id = await db.insertUser(
+        user = await auth.signUp(
           name: _nameCtrl.text,
           email: email,
           password: _passCtrl.text,
@@ -90,12 +79,6 @@ class _LoginScreenState extends State<LoginScreen> {
           age: int.tryParse(_ageCtrl.text.trim()),
           specialty: _specialty,
         );
-        user = {
-          'id': id,
-          'name': _nameCtrl.text.trim(),
-          'age': int.tryParse(_ageCtrl.text.trim()),
-          'role': _role,
-        };
       }
 
       if (!mounted) return;
@@ -104,7 +87,7 @@ class _LoginScreenState extends State<LoginScreen> {
         SnackBar(
           backgroundColor: AppColors.primary,
           content: Text(_isLogin
-              ? 'Welcome back, ${user['name']}!'
+              ? 'Welcome back, ${user.name}!'
               : 'Account created successfully!'),
         ),
       );
@@ -112,12 +95,14 @@ class _LoginScreenState extends State<LoginScreen> {
         context,
         '/home',
         arguments: {
-          'id': user['id'],
-          'role': user['role'],
-          'name': user['name'],
-          'age': (user['age'] ?? '').toString(),
+          'id': user.id,
+          'role': user.role,
+          'name': user.name,
+          'age': (user.age ?? '').toString(),
         },
       );
+    } on AuthException catch (e) {
+      fail(e.message);
     } catch (e) {
       fail('Something went wrong. Please try again.');
     }
@@ -150,13 +135,35 @@ class _LoginScreenState extends State<LoginScreen> {
             child: const Text('Cancel'),
           ),
           TextButton(
-            onPressed: () {
+            onPressed: () async {
+              final email = ctrl.text.trim();
+              final messenger = ScaffoldMessenger.of(context);
+              final auth = context.read<AuthRepository>();
               Navigator.pop(ctx);
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('Password reset link sent to your email'),
-                ),
-              );
+              if (Validators.email(email) != null) {
+                messenger.showSnackBar(
+                  const SnackBar(
+                    backgroundColor: AppColors.error,
+                    content: Text('Please enter a valid email address'),
+                  ),
+                );
+                return;
+              }
+              try {
+                await auth.sendPasswordReset(email);
+                messenger.showSnackBar(
+                  const SnackBar(
+                    content: Text('Password reset link sent to your email'),
+                  ),
+                );
+              } on AuthException catch (e) {
+                messenger.showSnackBar(
+                  SnackBar(
+                    backgroundColor: AppColors.error,
+                    content: Text(e.message),
+                  ),
+                );
+              }
             },
             child: const Text('Send Link'),
           ),
@@ -263,15 +270,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         textCapitalization: TextCapitalization.words,
                         decoration:
                             _decoration('Full Name', LucideIcons.user),
-                        validator: (v) {
-                          if (v == null || v.trim().isEmpty) {
-                            return 'Please enter your name';
-                          }
-                          if (v.trim().length < 3) {
-                            return 'Name must be at least 3 characters';
-                          }
-                          return null;
-                        },
+                        validator: Validators.name,
                       ),
                       const SizedBox(height: 16),
                     ],
@@ -280,14 +279,7 @@ class _LoginScreenState extends State<LoginScreen> {
                       controller: _emailCtrl,
                       keyboardType: TextInputType.emailAddress,
                       decoration: _decoration('Email', LucideIcons.mail),
-                      validator: (v) {
-                        if (v == null || v.trim().isEmpty) {
-                          return 'Please enter your email';
-                        }
-                        final ok = RegExp(r'^[\w\.\-]+@[\w\-]+\.[\w\.\-]+$')
-                            .hasMatch(v.trim());
-                        return ok ? null : 'Enter a valid email address';
-                      },
+                      validator: Validators.email,
                     ),
                     const SizedBox(height: 16),
 
@@ -297,14 +289,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         keyboardType: TextInputType.number,
                         decoration:
                             _decoration('Age', LucideIcons.cake),
-                        validator: (v) {
-                          final age = int.tryParse(v ?? '');
-                          if (age == null) return 'Please enter your age';
-                          if (age < 1 || age > 120) {
-                            return 'Enter a valid age (1-120)';
-                          }
-                          return null;
-                        },
+                        validator: Validators.age,
                       ),
                       const SizedBox(height: 16),
                     ],
@@ -319,8 +304,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                 DropdownMenuItem(value: s, child: Text(s)))
                             .toList(),
                         onChanged: (v) => setState(() => _specialty = v),
-                        validator: (v) =>
-                            v == null ? 'Please select your specialty' : null,
+                        validator: Validators.specialty,
                       ),
                       const SizedBox(height: 16),
                     ],
@@ -339,15 +323,7 @@ class _LoginScreenState extends State<LoginScreen> {
                               setState(() => _hidePass = !_hidePass),
                         ),
                       ),
-                      validator: (v) {
-                        if (v == null || v.isEmpty) {
-                          return 'Please enter your password';
-                        }
-                        if (v.length < 6) {
-                          return 'Password must be at least 6 characters';
-                        }
-                        return null;
-                      },
+                      validator: Validators.password,
                     ),
                     const SizedBox(height: 16),
 
@@ -366,9 +342,8 @@ class _LoginScreenState extends State<LoginScreen> {
                                 () => _hideConfirm = !_hideConfirm),
                           ),
                         ),
-                        validator: (v) => v != _passCtrl.text
-                            ? 'Passwords do not match'
-                            : null,
+                        validator: (v) =>
+                            Validators.confirmPassword(v, _passCtrl.text),
                       ),
                       const SizedBox(height: 16),
                     ],

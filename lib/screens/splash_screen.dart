@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:provider/provider.dart';
+import '../repositories/auth_repository.dart';
 import '../theme/app_theme.dart';
 
 class SplashScreen extends StatefulWidget {
@@ -35,9 +37,29 @@ class _SplashScreenState extends State<SplashScreen>
     _timer = Timer(const Duration(seconds: 4), _goToLogin);
   }
 
-  void _goToLogin() {
+  Future<void> _goToLogin() async {
     if (_navigated || !mounted) return;
     _navigated = true;
+    try {
+      final user = await context.read<AuthRepository>().getCurrentUser();
+      if (!mounted) return;
+      if (user != null) {
+        Navigator.pushReplacementNamed(
+          context,
+          '/home',
+          arguments: {
+            'id': user.id,
+            'role': user.role,
+            'name': user.name,
+            'age': (user.age ?? '').toString(),
+          },
+        );
+        return;
+      }
+    } catch (_) {
+      // Fall back to login screen if session lookup fails.
+    }
+    if (!mounted) return;
     Navigator.pushReplacementNamed(context, '/login');
   }
 

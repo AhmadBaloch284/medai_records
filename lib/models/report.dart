@@ -2,11 +2,16 @@ import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 class Report {
-  final int? id;
+  final String? id;
   final String title;
   final String category;
   final DateTime date;
+
+  /// Local path (used by SQLite or a downloaded cache copy on the phone).
   final String? filePath;
+
+  /// Cloud storage path inside the private Supabase `reports` bucket.
+  final String? storagePath;
 
   const Report({
     this.id,
@@ -14,14 +19,25 @@ class Report {
     required this.category,
     required this.date,
     this.filePath,
+    this.storagePath,
   });
 
+  Map<String, Object?> toJson() => {
+        'id': id,
+        'title': title,
+        'category': category,
+        'uploaded_at': date.toIso8601String(),
+        'file_path': filePath,
+        'storage_path': storagePath,
+      };
+
   factory Report.fromMap(Map<String, Object?> m) => Report(
-        id: m['id'] as int?,
+        id: m['id']?.toString(),
         title: m['title'] as String,
         category: m['category'] as String,
         date: DateTime.parse(m['uploaded_at'] as String),
         filePath: m['file_path'] as String?,
+        storagePath: m['storage_path'] as String?,
       );
 }
 

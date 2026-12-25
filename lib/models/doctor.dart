@@ -1,7 +1,7 @@
 import 'report.dart';
 
 class Doctor {
-  final int id;
+  final String id;
   final String name;
   final String specialty;
   final String email;
@@ -13,8 +13,15 @@ class Doctor {
     required this.email,
   });
 
+  Map<String, Object?> toJson() => {
+        'id': id,
+        'name': name,
+        'specialty': specialty,
+        'email': email,
+      };
+
   factory Doctor.fromMap(Map<String, Object?> m) => Doctor(
-        id: m['id'] as int,
+        id: m['id'].toString(),
         name: m['name'] as String,
         specialty: (m['specialty'] ?? 'General Physician') as String,
         email: m['email'] as String,
@@ -33,7 +40,7 @@ class Doctor {
   bool operator ==(Object other) => other is Doctor && other.id == id;
 
   @override
-  int get hashCode => id;
+  int get hashCode => id.hashCode;
 }
 
 List<String> categoriesForSpecialty(String specialty) {
