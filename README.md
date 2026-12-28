@@ -102,3 +102,10 @@ lib/
                                       # validators, password_hasher, network_errors,
                                       # offline_cache, data_export
 ```
+
+
+## Repository notes
+
+- This repository does not contain the real `lib/config/app_config.dart` (only `app_config.example.dart`); copy the example and add your own Supabase publishable key to run the app.
+- Binary assets (launcher images, `gradle-wrapper.jar`) and the CI workflow are not in this snapshot, so a fresh clone may need `flutter create .` / asset regeneration before building.
+- The admin doctor-verification work is on a local branch that has not been pushed yet.
